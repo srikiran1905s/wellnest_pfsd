@@ -1,0 +1,14 @@
+Django
+django-cors-headers
+strawberry-graphql[django]
+pymongo
+surrealdb
+python-dotenv
+PyJWT
+passlib[bcrypt]
+bcrypt==4.0.1
+scikit-learn
+nltk
+textblob
+numpy
+requests
