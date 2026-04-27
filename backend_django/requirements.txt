@@ -2,6 +2,7 @@ Django
 django-cors-headers
 strawberry-graphql[django]
 pymongo
+mongomock
 surrealdb
 python-dotenv
 PyJWT

@@ -1,22 +1,49 @@
 import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
-import requests
 from bson import ObjectId
 from pymongo import ReturnDocument
 from django.conf import settings
 from django.http import FileResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
+from ai.ml import build_ai_gentle_goal, ml_mood_signal
 from ai.pipeline import TextInsightEngine
 from apps.auth_api.jwt_utils import decode_token
 from apps.auth_api.services import get_user_by_id
+from db.collections import ai_insights_col, care_pulses_col, checkins_col, goals_col, predictions_col, users_col
 from db.mongo import mongo_db
 
 
 def _db():
     return mongo_db()
+
+
+def _users_col():
+    return users_col()
+
+
+def _checkins_col():
+    return checkins_col()
+
+
+def _goals_col():
+    return goals_col()
+
+
+def _care_pulses_col():
+    return care_pulses_col()
+
+
+def _predictions_col():
+    return predictions_col()
+
+
+def _ai_insights_col():
+    return ai_insights_col()
 
 
 def _now_iso() -> str:
@@ -82,13 +109,17 @@ def _ollama_reply(user_message: str) -> str | None:
     }
 
     try:
-        resp = requests.post(url, json=body, timeout=timeout)
-        if resp.status_code >= 400:
-            return None
-        payload = resp.json() if resp.content else {}
+        request = Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8") or "{}")
         txt = str(payload.get("response") or "").strip()
         return txt or None
-    except (requests.RequestException, ValueError, TypeError):
+    except (HTTPError, URLError, ValueError, TypeError, TimeoutError, OSError):
         return None
 
 
@@ -156,11 +187,70 @@ def _find_linked_mother(family_user: dict) -> dict | None:
 
 
 def _latest_checkin(user_id: str) -> dict | None:
-    return _db()["checkins"].find_one({"user_id": user_id}, sort=[("entryDate", -1), ("updatedAt", -1)])
+    return _checkins_col().find_one({"user_id": user_id}, sort=[("entryDate", -1), ("updatedAt", -1)])
+
+
+def _goal_progress_for_mother(mother_id: str) -> dict:
+    col = _goals_col()
+    total = int(col.count_documents({"assignedTo": mother_id}))
+    completed = int(col.count_documents({"assignedTo": mother_id, "completed": True}))
+    active = int(col.count_documents({"assignedTo": mother_id, "completed": False}))
+    last_goal = col.find_one({"assignedTo": mother_id}, sort=[("assignedAt", -1)])
+    return {
+        "total": total,
+        "completed": completed,
+        "active": active,
+        "completionRate": round((completed / total) * 100, 1) if total > 0 else 0.0,
+        "latestGoalText": (last_goal or {}).get("goalText"),
+        "latestGoalCompleted": bool((last_goal or {}).get("completed", False)) if last_goal else None,
+    }
+
+
+def _auto_assign_goal_for_mood(mother: dict, latest: dict) -> dict | None:
+    mood = (latest.get("mood") or "NEUTRAL").upper()
+    if mood not in {"STRESSED", "SAD", "TIRED"}:
+        return None
+
+    col = _goals_col()
+    # Keep only one active mood-based AI goal per mother to avoid noisy duplicates.
+    has_active = col.count_documents({"assignedTo": mother["id"], "completed": False}) > 0
+    if has_active:
+        return None
+
+    # Avoid assigning multiple AI goals on the same day when check-ins are edited.
+    already_today = col.count_documents(
+        {
+            "assignedTo": mother["id"],
+            "goalSource": "AI",
+            "assignedAt": {"$regex": f"^{_today_str()}"},
+        }
+    )
+    if already_today > 0:
+        return None
+
+    ml = ml_mood_signal(mother["id"], latest)
+
+    goal = {
+        "id": _next_id("goals"),
+        "assignedBy": "AI_SYSTEM",
+        "assignedTo": mother["id"],
+        "goalText": build_ai_gentle_goal(mother, latest, ml=ml),
+        "goalSource": "AI",
+        "goalReason": f"mood:{mood}",
+        "mlRiskScore": ml.get("riskScore"),
+        "mlRiskLevel": ml.get("riskLevel"),
+        "completed": False,
+        "assignedAt": _now_iso(),
+        "completedAt": None,
+    }
+    col.insert_one(goal)
+    _create_notification(mother["id"], "GENTLE_GOAL", "Gentle goal", "Nesti assigned a mood-based gentle goal.")
+    return goal
 
 
 def _entries_for_user(user_id: str):
-    return list(_db()["checkins"].find({"user_id": user_id}).sort([("entryDate", -1)]))
+    # Include updatedAt to stabilize ordering when same-day records were duplicated.
+    return list(_checkins_col().find({"user_id": user_id}).sort([("entryDate", -1), ("updatedAt", -1)]))
 
 
 def _create_notification(user_id: str, n_type: str, title: str, message: str):
@@ -223,14 +313,58 @@ def checkin_save(request):
         "updatedAt": _now_iso(),
     }
 
-    _db()["checkins"].update_one(
+    _checkins_col().update_one(
         {"user_id": user["id"], "entryDate": today},
         {"$set": checkin_doc},
         upsert=True,
     )
 
+    risk_payload = ml_mood_signal(user["id"], checkin_doc)
+    _predictions_col().update_one(
+        {"user_id": user["id"], "entryDate": today},
+        {
+            "$set": {
+                "user_id": user["id"],
+                "entryDate": today,
+                "mood": mood,
+                "riskLevel": risk_payload.get("riskLevel", "LOW"),
+                "riskScore": risk_payload.get("riskScore", 0.2),
+                "model": "ml_mood_signal_v1",
+                "createdAt": _now_iso(),
+            }
+        },
+        upsert=True,
+    )
+    _ai_insights_col().update_one(
+        {"user_id": user["id"], "entryDate": today},
+        {
+            "$set": {
+                "user_id": user["id"],
+                "entryDate": today,
+                "insight": checkin_doc.get("bertNestiMessage")
+                or "You are showing up for yourself. That matters.",
+                "detectedEmotion": checkin_doc.get("bertDetectedEmotion") or mood,
+                "confidence": checkin_doc.get("bertConfidence") or 0.65,
+                "createdAt": _now_iso(),
+            }
+        },
+        upsert=True,
+    )
+
+    # Defensive cleanup for legacy duplicate rows from earlier runs/migrations.
+    # Keep the newest row and delete older rows for the same user/day.
+    day_rows = list(
+        _checkins_col()
+        .find({"user_id": user["id"], "entryDate": today}, {"_id": 1, "updatedAt": 1})
+        .sort([("updatedAt", -1), ("_id", -1)])
+    )
+    if len(day_rows) > 1:
+        stale_ids = [row["_id"] for row in day_rows[1:] if row.get("_id")]
+        if stale_ids:
+            _checkins_col().delete_many({"_id": {"$in": stale_ids}})
+
     if mood in {"STRESSED", "SAD"}:
-        family = list(_db()["users"].find({"linked_mother_id": ObjectId(user["id"])}))
+        family = list(_users_col().find({"linked_mother_id": ObjectId(user["id"])}))
         for f in family:
             _create_notification(
                 str(f["_id"]),
@@ -238,6 +372,10 @@ def checkin_save(request):
                 "Mom Needs Attention",
                 "Your mother logged high stress today. A gentle check-in could help right now.",
             )
+
+    auto_goal = None
+    if user.get("role") == "MOTHER":
+        auto_goal = _auto_assign_goal_for_mood(user, checkin_doc)
 
     return JsonResponse(
         {
@@ -252,6 +390,8 @@ def checkin_save(request):
                 "confidence": checkin_doc.get("bertConfidence"),
                 "message": checkin_doc.get("bertNestiMessage"),
             },
+            "aiGoalAssigned": bool(auto_goal),
+            "aiGoal": _strip_mongo_id(auto_goal) if auto_goal else None,
         }
     )
 
@@ -261,7 +401,7 @@ def checkin_insight(request):
     user = _auth_user(request)
     if not user:
         return _unauthorized()
-    today = _db()["checkins"].find_one({"user_id": user["id"], "entryDate": _today_str()})
+    today = _checkins_col().find_one({"user_id": user["id"], "entryDate": _today_str()})
     if not today:
         return JsonResponse({"insight": "Nothing logged yet. One gentle check-in can start your streak today."})
     mood = (today.get("mood") or "NEUTRAL").upper()
@@ -280,7 +420,7 @@ def checkin_emotion_history(request):
     user = _auth_user(request)
     if not user:
         return _unauthorized()
-    rows = list(_db()["checkins"].find({"user_id": user["id"]}).sort([("entryDate", -1)]).limit(7))
+    rows = list(_checkins_col().find({"user_id": user["id"]}).sort([("entryDate", -1)]).limit(7))
     out = []
     for r in rows:
         emotion = r.get("bertDetectedEmotion") or r.get("mood") or "NEUTRAL"
@@ -303,7 +443,11 @@ def dashboard_summary(request):
 
     entries = _entries_for_user(user["id"])
     today = _today_str()
-    today_entry = next((e for e in entries if e.get("entryDate") == today), None)
+    # Prefer the latest updated row for today when historical duplicates exist.
+    today_entry = _checkins_col().find_one(
+        {"user_id": user["id"], "entryDate": today},
+        sort=[("updatedAt", -1), ("_id", -1)],
+    ) or next((e for e in entries if e.get("entryDate") == today), None)
 
     streak = 0
     cursor = date.today()
@@ -360,11 +504,16 @@ def dashboard_ml_insights(request):
         return _unauthorized()
     rows = _entries_for_user(user["id"])
     notes_count = sum(1 for r in rows if r.get("notes"))
-    risk_score = 0.2
-    if rows:
-        stressed = sum(1 for r in rows[:7] if (r.get("mood") or "").upper() in {"STRESSED", "SAD"})
-        risk_score = min(0.95, stressed / 7)
-    label = "HIGH" if risk_score >= 0.6 else "MEDIUM" if risk_score >= 0.35 else "LOW"
+    latest_prediction = _predictions_col().find_one({"user_id": user["id"]}, sort=[("createdAt", -1)])
+    if latest_prediction:
+        risk_score = float(latest_prediction.get("riskScore", 0.2))
+        label = str(latest_prediction.get("riskLevel") or "LOW").upper()
+    else:
+        risk_score = 0.2
+        if rows:
+            stressed = sum(1 for r in rows[:7] if (r.get("mood") or "").upper() in {"STRESSED", "SAD"})
+            risk_score = min(0.95, stressed / 7)
+        label = "HIGH" if risk_score >= 0.6 else "MEDIUM" if risk_score >= 0.35 else "LOW"
     return JsonResponse(
         {
             "risk_prediction": {
@@ -391,7 +540,7 @@ def care_pulse_latest(request):
     user = _auth_user(request)
     if not user:
         return _unauthorized()
-    pulse = _db()["care_pulses"].find_one({"receiver_id": user["id"]}, sort=[("sentAt", -1)])
+    pulse = _care_pulses_col().find_one({"receiver_id": user["id"]}, sort=[("sentAt", -1)])
     if not pulse:
         return JsonResponse(None, safe=False)
     return JsonResponse(
@@ -409,7 +558,7 @@ def care_pulse_inbox(request):
     user = _auth_user(request)
     if not user:
         return _unauthorized()
-    rows = list(_db()["care_pulses"].find({"receiver_id": user["id"]}).sort([("sentAt", -1)]))
+    rows = list(_care_pulses_col().find({"receiver_id": user["id"]}).sort([("sentAt", -1)]))
     return JsonResponse(
         [
             {
@@ -440,11 +589,13 @@ def care_pulse_send(request):
         "id": _next_id("care_pulses"),
         "sender_id": user["id"],
         "receiver_id": mother["id"],
-        "message": (payload.get("message") or "Thinking about you").strip(),
+        "goalText": _build_ai_gentle_goal(mother, latest, ml=ml),
         "sentAt": _now_iso(),
         "read": False,
+        "mlRiskScore": ml.get("riskScore"),
+        "mlRiskLevel": ml.get("riskLevel"),
     }
-    _db()["care_pulses"].insert_one(doc)
+    _care_pulses_col().insert_one(doc)
     _create_notification(mother["id"], "CARE_PULSE", "Family love", "Your family is thinking of you.")
     return JsonResponse(_strip_mongo_id(doc))
 
@@ -477,7 +628,7 @@ def family_mom_summary(request):
             }
         )
 
-    rows = list(_db()["checkins"].find({"user_id": mother["id"]}).sort([("entryDate", -1)]).limit(7))
+    rows = list(_checkins_col().find({"user_id": mother["id"]}).sort([("entryDate", -1)]).limit(7))
     today = rows[0] if rows else None
     mood = (today or {}).get("mood")
     emoji = "🌿"
@@ -502,6 +653,10 @@ def family_mom_summary(request):
         tone = "good"
         msg = "Mom is flourishing! 🌸"
 
+    goal_progress = _goal_progress_for_mother(mother["id"])
+    if goal_progress["total"] > 0:
+        msg = f"{msg} | Goals: {goal_progress['completed']}/{goal_progress['total']} completed"
+
     return JsonResponse(
         {
             "moodEmoji": emoji,
@@ -509,6 +664,7 @@ def family_mom_summary(request):
             "last7Scores": scores,
             "statusMessage": msg,
             "statusTone": tone,
+            "goalProgress": goal_progress,
         }
     )
 
@@ -525,7 +681,7 @@ def family_mom_calendar(request):
     if not p.get("shareCalendar", True) or p.get("privacyLevel") in {"PRIVATE", "SUMMARY"}:
         return JsonResponse({"days": []})
 
-    rows = list(_db()["checkins"].find({"user_id": mother["id"]}).sort([("entryDate", -1)]).limit(30))
+    rows = list(_checkins_col().find({"user_id": mother["id"]}).sort([("entryDate", -1)]).limit(30))
     by_date = {r.get("entryDate"): r for r in rows}
     days = []
     d = date.today() - timedelta(days=29)
@@ -552,7 +708,7 @@ def family_mom_ml_risk(request):
     if not mother:
         return JsonResponse({"showAlert": False, "message": "Link to mom first"})
 
-    rows = list(_db()["checkins"].find({"user_id": mother["id"]}).sort([("entryDate", -1)]).limit(7))
+    rows = list(_checkins_col().find({"user_id": mother["id"]}).sort([("entryDate", -1)]).limit(7))
     stressed = sum(1 for r in rows if (r.get("mood") or "").upper() in {"STRESSED", "SAD"})
     score = round(stressed / 7 if rows else 0.0, 2)
     show = score >= 0.5
@@ -594,19 +750,31 @@ def family_mom_care_guide(request):
     latest = _latest_checkin(mother["id"]) or {}
     mood = (latest.get("mood") or "NEUTRAL").upper()
     low = mood in {"STRESSED", "SAD"}
+    goal_progress = _goal_progress_for_mother(mother["id"])
     return JsonResponse(
         {
             "moodEmoji": "💜" if low else "🌸",
             "moodLabel": mood,
             "wellnessLevel": "low" if low else "good",
             "moodTrend": "stable",
-            "trendDescription": "Mood trend dipped this week; gentle support can help today" if low else "Mood appears steady.",
+            "trendDescription": (
+                f"Mood trend dipped this week; goals done: {goal_progress['completed']}/{goal_progress['total']}"
+                if low
+                else f"Mood appears steady. Goals done: {goal_progress['completed']}/{goal_progress['total']}"
+            ),
             "doDos": ["Do a short check-in", "Offer one concrete help"],
             "dontDos": ["Avoid advice-first replies", "Avoid too many questions"],
             "suggestions": [
-                {"title": "Send a Care Pulse", "description": "Keep it short and kind", "emoji": "❤️", "actionType": "care_pulse"}
+                {"title": "Send a Care Pulse", "description": "Keep it short and kind", "emoji": "❤️", "actionType": "care_pulse"},
+                {
+                    "title": "Assign AI Gentle Goal",
+                    "description": "Create one mood-aware task for mom",
+                    "emoji": "🌼",
+                    "actionType": "assign_ai_goal",
+                },
             ],
             "personalCareTip": "Small, consistent support helps a lot.",
+            "goalProgress": goal_progress,
         }
     )
 
@@ -621,9 +789,9 @@ def family_mom_inbox(request):
 
     notes = list(_db()["love_notes"].find({"receiver_id": user["id"]}).sort([("sentAt", -1)]))
     voices = list(_db()["voice_hugs"].find({"receiver_id": user["id"]}).sort([("sentAt", -1)]))
-    pulses = list(_db()["care_pulses"].find({"receiver_id": user["id"]}).sort([("sentAt", -1)]))
+    pulses = list(_care_pulses_col().find({"receiver_id": user["id"]}).sort([("sentAt", -1)]))
 
-    users = _db()["users"]
+    users = _users_col()
 
     items = []
     for n in notes:
@@ -674,7 +842,7 @@ def family_archive(request):
         return _unauthorized()
 
     notes = list(_db()["love_notes"].find({"sender_id": user["id"]}).sort([("sentAt", -1)]))
-    pulses = list(_db()["care_pulses"].find({"sender_id": user["id"]}).sort([("sentAt", -1)]))
+    pulses = list(_care_pulses_col().find({"sender_id": user["id"]}).sort([("sentAt", -1)]))
     voices = list(_db()["voice_hugs"].find({"sender_id": user["id"]}).sort([("sentAt", -1)]))
 
     items = []
@@ -700,16 +868,59 @@ def gentle_goal_assign(request):
     if not mother:
         return JsonResponse({"detail": "Link to mom first"}, status=400)
     payload = _loads_body(request)
+    latest = _latest_checkin(mother["id"]) or {}
+    ml = ml_mood_signal(mother["id"], latest)
+    requested_text = (payload.get("goalText") or "").strip()
+    use_ai = bool(payload.get("useAi", False)) or not requested_text
+    goal_text = build_ai_gentle_goal(mother, latest, requested_text if requested_text else None, ml=ml) if use_ai else requested_text
+
     goal = {
-        "id": _next_id("gentle_goals"),
+        "id": _next_id("goals"),
         "assignedBy": user["id"],
         "assignedTo": mother["id"],
-        "goalText": (payload.get("goalText") or "Let's take a gentle walk today.").strip(),
+        "goalText": goal_text,
+        "goalSource": "AI" if use_ai else "MANUAL",
+        "mlRiskScore": ml.get("riskScore") if use_ai else None,
+        "mlRiskLevel": ml.get("riskLevel") if use_ai else None,
         "completed": False,
         "assignedAt": _now_iso(),
+        "completedAt": None,
     }
-    _db()["gentle_goals"].insert_one(goal)
+    _goals_col().insert_one(goal)
     _create_notification(mother["id"], "GENTLE_GOAL", "Gentle goal", "A gentle goal from your family.")
+    return JsonResponse(_strip_mongo_id(goal))
+
+
+@csrf_exempt
+def gentle_goal_assign_ai(request):
+    if request.method != "POST":
+        return JsonResponse({"detail": "Method not allowed"}, status=405)
+    user = _auth_user(request)
+    if not user:
+        return _unauthorized()
+    mother = _find_linked_mother(user)
+    if not mother:
+        return JsonResponse({"detail": "Link to mom first"}, status=400)
+
+    latest = _latest_checkin(mother["id"]) or {}
+    ml = ml_mood_signal(mother["id"], latest)
+    mood = (latest.get("mood") or "NEUTRAL").upper()
+    goal_text = build_ai_gentle_goal(mother, latest, None, ml=ml)
+    goal = {
+        "id": _next_id("goals"),
+        "assignedBy": user["id"],
+        "assignedTo": mother["id"],
+        "goalText": goal_text,
+        "goalSource": "AI",
+        "goalReason": f"mood:{mood}",
+        "mlRiskScore": ml.get("riskScore"),
+        "mlRiskLevel": ml.get("riskLevel"),
+        "completed": False,
+        "assignedAt": _now_iso(),
+        "completedAt": None,
+    }
+    _goals_col().insert_one(goal)
+    _create_notification(mother["id"], "GENTLE_GOAL", "Gentle goal", "A new AI gentle goal was assigned.")
     return JsonResponse(_strip_mongo_id(goal))
 
 
@@ -718,7 +929,7 @@ def gentle_goal_active(request):
     user = _auth_user(request)
     if not user:
         return _unauthorized()
-    rows = list(_db()["gentle_goals"].find({"assignedTo": user["id"], "completed": False}).sort([("assignedAt", -1)]))
+    rows = list(_goals_col().find({"assignedTo": user["id"], "completed": False}).sort([("assignedAt", -1)]))
     return JsonResponse([_strip_mongo_id(r) for r in rows], safe=False)
 
 
@@ -735,7 +946,10 @@ def gentle_goal_complete(request):
     except Exception:
         return JsonResponse({"detail": "Invalid goalId"}, status=400)
 
-    _db()["gentle_goals"].update_one({"id": gid, "assignedTo": user["id"]}, {"$set": {"completed": True}})
+    _goals_col().update_one(
+        {"id": gid, "assignedTo": user["id"]},
+        {"$set": {"completed": True, "completedAt": _now_iso()}},
+    )
     return JsonResponse({"ok": True})
 
 
@@ -945,7 +1159,7 @@ def reports_weekly(request):
         return _unauthorized()
 
     since = date.today() - timedelta(days=6)
-    rows = list(_db()["checkins"].find({"user_id": user["id"], "entryDate": {"$gte": since.isoformat()}}))
+    rows = list(_checkins_col().find({"user_id": user["id"], "entryDate": {"$gte": since.isoformat()}}))
 
     sleep_map = {"POOR": 30, "OKAY": 60, "GOOD": 100}
     sleep_scores = [sleep_map.get((r.get("sleepQuality") or "OKAY").upper(), 60) for r in rows]
@@ -973,7 +1187,7 @@ def reports_monthly(request):
         return _unauthorized()
 
     since = date.today() - timedelta(days=29)
-    rows = list(_db()["checkins"].find({"user_id": user["id"], "entryDate": {"$gte": since.isoformat()}}))
+    rows = list(_checkins_col().find({"user_id": user["id"], "entryDate": {"$gte": since.isoformat()}}))
     by_day = {r.get("entryDate"): r for r in rows}
 
     trend = []

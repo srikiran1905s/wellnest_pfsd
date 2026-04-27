@@ -3,7 +3,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR / ".env", override=True)
 
 # Django-owned frontend serving paths.
 FRONTEND_TEMPLATE_DIR = BASE_DIR / "templates"
@@ -82,6 +82,16 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # Custom project settings
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "wellnest")
+MONGO_STRICT = os.getenv("MONGO_STRICT", "False").lower() == "true"
+MONGO_ALLOW_MOCK_FALLBACK = os.getenv("MONGO_ALLOW_MOCK_FALLBACK", str(DEBUG)).lower() == "true"
+MONGO_APP_NAME = os.getenv("MONGO_APP_NAME", "wellnest-backend")
+MONGO_RETRY_WRITES = os.getenv("MONGO_RETRY_WRITES", "True").lower() == "true"
+MONGO_SERVER_SELECTION_TIMEOUT_MS = int(os.getenv("MONGO_SERVER_SELECTION_TIMEOUT_MS", "4000"))
+MONGO_CONNECT_TIMEOUT_MS = int(os.getenv("MONGO_CONNECT_TIMEOUT_MS", "4000"))
+MONGO_SOCKET_TIMEOUT_MS = int(os.getenv("MONGO_SOCKET_TIMEOUT_MS", "8000"))
+MONGO_MAX_POOL_SIZE = int(os.getenv("MONGO_MAX_POOL_SIZE", "100"))
+MONGO_MIN_POOL_SIZE = int(os.getenv("MONGO_MIN_POOL_SIZE", "5"))
+MONGO_TLS_ALLOW_INVALID_CERTS = os.getenv("MONGO_TLS_ALLOW_INVALID_CERTS", "False").lower() == "true"
 
 SURREAL_URL = os.getenv("SURREAL_URL", "ws://localhost:8001/rpc")
 SURREAL_USER = os.getenv("SURREAL_USER", "root")

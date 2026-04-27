@@ -1,6 +1,7 @@
 from bson import ObjectId
 from passlib.context import CryptContext
 
+from db.collections import family_links_col
 from db.mongo import mongo_db
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -143,6 +144,18 @@ def link_mother_by_email(family_user_id: str, mother_email: str) -> dict:
     _child_col().update_one(
         {"_id": ObjectId(family_user_id)},
         {"$set": {"linked_mother_id": mother_doc["_id"]}},
+        upsert=True,
+    )
+
+    family_links_col().update_one(
+        {"family_user_id": family_user_id},
+        {
+            "$set": {
+                "family_user_id": family_user_id,
+                "mother_user_id": str(mother_doc["_id"]),
+                "status": "ACTIVE",
+            }
+        },
         upsert=True,
     )
 

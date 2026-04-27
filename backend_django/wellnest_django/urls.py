@@ -31,6 +31,7 @@ from apps.wellness.rest_api import (
     family_mom_summary,
     gentle_goal_active,
     gentle_goal_assign,
+    gentle_goal_assign_ai,
     gentle_goal_complete,
     love_note_send,
     nesti_chat,
@@ -72,9 +73,15 @@ def frontend_public_file(_: object, file_path: str):
 
 
 def frontend_index(request):
-    demo_user = mongo_db()["users"].find_one({"email": "family@gmail.com"})
-    if not demo_user:
-        demo_user = mongo_db()["users"].find_one({"role": "FAMILY"})
+    demo_user = None
+    try:
+        db = mongo_db()
+        demo_user = db["users"].find_one({"email": "family@gmail.com"})
+        if not demo_user:
+            demo_user = db["users"].find_one({"role": "FAMILY"})
+    except Exception:
+        # Keep frontend bootable even when Mongo is unavailable in local/dev setups.
+        demo_user = None
 
     demo_token = None
     demo_user_json = None
@@ -115,6 +122,7 @@ urlpatterns = [
     path("api/family/archive", family_archive),
     path("api/family/link", family_link),
     path("api/gentle-goal/assign", gentle_goal_assign),
+    path("api/gentle-goal/assign-ai", gentle_goal_assign_ai),
     path("api/gentle-goal/active", gentle_goal_active),
     path("api/gentle-goal/complete", gentle_goal_complete),
     path("api/love-note/send", love_note_send),
